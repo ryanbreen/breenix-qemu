@@ -877,6 +877,25 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     }
 }
 
+/*
+ * The guest has every Command chord while its window has the keyboard, wherever
+ * the pointer is. macOS takes its own (Command-Tab) before the application.
+ */
+- (bool) guestHasCommandKey
+{
+    return [[self window] isKeyWindow];
+}
+
+/* Control-Command-F, the only menu shortcut: it is also the way out of full screen. */
+static bool is_full_screen_shortcut(NSEvent *event)
+{
+    const NSEventModifierFlags chord = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+
+    return ([event modifierFlags] & (chord | NSEventModifierFlagShift |
+                                     NSEventModifierFlagOption)) == chord &&
+           [[event charactersIgnoringModifiers] isEqualToString:@"f"];
+}
+
 - (bool) handleEvent:(NSEvent *)event
 {
     return bool_with_bql(^{
@@ -1009,9 +1028,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
                     }
                     break;
 
-                /* Don't pass command key changes to guest unless mouse is grabbed */
+                /* Don't pass command key changes to guest unless it has the keyboard */
                 case kVK_Command:
-                    if (isMouseGrabbed &&
+                    if ([self guestHasCommandKey] &&
                         !!(modifiers & NSEventModifierFlagCommand) &&
                         left_command_key_enabled) {
                         if (swap_opt_cmd) {
@@ -1023,7 +1042,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
                     break;
 
                 case kVK_RightCommand:
-                    if (isMouseGrabbed &&
+                    if ([self guestHasCommandKey] &&
                         !!(modifiers & NSEventModifierFlagCommand)) {
                         if (swap_opt_cmd) {
                             [self toggleKey:Q_KEY_CODE_ALT_R];
@@ -1037,8 +1056,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         case NSEventTypeKeyDown:
             keycode = cocoa_keycode_to_qemu([event keyCode]);
 
-            // forward command key combos to the host UI unless the mouse is grabbed
-            if (!isMouseGrabbed && ([event modifierFlags] & NSEventModifierFlagCommand)) {
+            // forward command key combos to the host UI unless the guest has the keyboard
+            if (is_full_screen_shortcut(event) ||
+                (![self guestHasCommandKey] && ([event modifierFlags] & NSEventModifierFlagCommand))) {
                 return false;
             }
 
@@ -1075,7 +1095,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
             // don't pass the guest a spurious key-up if we treated this
             // command-key combo as a host UI action
-            if (!isMouseGrabbed && ([event modifierFlags] & NSEventModifierFlagCommand)) {
+            if (![self guestHasCommandKey] && ([event modifierFlags] & NSEventModifierFlagCommand)) {
                 return true;
             }
 
@@ -1884,6 +1904,11 @@ static void create_initial_menus(void)
     [NSApp setMainMenu:[[NSMenu alloc] init]];
     [NSApp setServicesMenu:[[NSMenu alloc] initWithTitle:@"Services"]];
 
+    /*
+     * The guest's shortcuts use the Command key, so no item here has a key a
+     * guest shortcut could share, least of all Quit, which cuts its power.
+     */
+
     // Application menu
     menu = [[NSMenu alloc] initWithTitle:@""];
     [menu addItemWithTitle:@"About QEMU" action:@selector(do_about_menu_item:) keyEquivalent:@""]; // About QEMU
@@ -1891,12 +1916,11 @@ static void create_initial_menus(void)
     menuItem = [menu addItemWithTitle:@"Services" action:nil keyEquivalent:@""];
     [menuItem setSubmenu:[NSApp servicesMenu]];
     [menu addItem:[NSMenuItem separatorItem]];
-    [menu addItemWithTitle:@"Hide QEMU" action:@selector(hide:) keyEquivalent:@"h"]; //Hide QEMU
-    menuItem = (NSMenuItem *)[menu addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"]; // Hide Others
-    [menuItem setKeyEquivalentModifierMask:(NSEventModifierFlagOption|NSEventModifierFlagCommand)];
+    [menu addItemWithTitle:@"Hide QEMU" action:@selector(hide:) keyEquivalent:@""]; //Hide QEMU
+    [menu addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@""]; // Hide Others
     [menu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""]; // Show All
     [menu addItem:[NSMenuItem separatorItem]]; //Separator
-    [menu addItemWithTitle:@"Quit QEMU" action:@selector(terminate:) keyEquivalent:@"q"];
+    [menu addItemWithTitle:@"Quit QEMU" action:@selector(terminate:) keyEquivalent:@""];
     menuItem = [[NSMenuItem alloc] initWithTitle:@"Apple" action:nil keyEquivalent:@""];
     [menuItem setSubmenu:menu];
     [[NSApp mainMenu] addItem:menuItem];
@@ -1918,7 +1942,9 @@ static void create_initial_menus(void)
 
     // View menu
     menu = [[NSMenu alloc] initWithTitle:@"View"];
-    [menu addItem: [[[NSMenuItem alloc] initWithTitle:@"Enter Fullscreen" action:@selector(doToggleFullScreen:) keyEquivalent:@"f"] autorelease]]; // Fullscreen
+    menuItem = [[[NSMenuItem alloc] initWithTitle:@"Enter Fullscreen" action:@selector(doToggleFullScreen:) keyEquivalent:@"f"] autorelease]; // Fullscreen
+    [menuItem setKeyEquivalentModifierMask:(NSEventModifierFlagControl|NSEventModifierFlagCommand)];
+    [menu addItem: menuItem];
     menuItem = [[[NSMenuItem alloc] initWithTitle:@"Zoom To Fit" action:@selector(zoomToFit:) keyEquivalent:@""] autorelease];
     [menuItem setState: [[cocoaView window] styleMask] & NSWindowStyleMaskResizable ? NSControlStateValueOn : NSControlStateValueOff];
     [menu addItem: menuItem];
@@ -1957,7 +1983,7 @@ static void create_initial_menus(void)
 
     // Window menu
     menu = [[NSMenu alloc] initWithTitle:@"Window"];
-    [menu addItem: [[[NSMenuItem alloc] initWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"] autorelease]]; // Miniaturize
+    [menu addItem: [[[NSMenuItem alloc] initWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@""] autorelease]]; // Miniaturize
     menuItem = [[[NSMenuItem alloc] initWithTitle:@"Window" action:nil keyEquivalent:@""] autorelease];
     [menuItem setSubmenu:menu];
     [[NSApp mainMenu] addItem:menuItem];
@@ -1965,7 +1991,7 @@ static void create_initial_menus(void)
 
     // Help menu
     menu = [[NSMenu alloc] initWithTitle:@"Help"];
-    [menu addItem: [[[NSMenuItem alloc] initWithTitle:@"QEMU Documentation" action:@selector(showQEMUDoc:) keyEquivalent:@"?"] autorelease]]; // QEMU Help
+    [menu addItem: [[[NSMenuItem alloc] initWithTitle:@"QEMU Documentation" action:@selector(showQEMUDoc:) keyEquivalent:@""] autorelease]]; // QEMU Help
     menuItem = [[[NSMenuItem alloc] initWithTitle:@"Window" action:nil keyEquivalent:@""] autorelease];
     [menuItem setSubmenu:menu];
     [[NSApp mainMenu] addItem:menuItem];
