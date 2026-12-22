@@ -1427,6 +1427,7 @@ static bool is_full_screen_shortcut(NSEvent *event)
 {
 }
 - (void)doToggleFullScreen:(id)sender;
+- (void)doMinimize:(id)sender;
 - (void)showQEMUDoc:(id)sender;
 - (void)zoomToFit:(id) sender;
 - (void)displayConsole:(id)sender;
@@ -1617,6 +1618,15 @@ static bool is_full_screen_shortcut(NSEvent *event)
 - (void) doToggleFullScreen:(id)sender
 {
     [[cocoaView window] toggleFullScreen:sender];
+}
+
+/*
+ * The menu item's own selector: AppKit gives a performMiniaturize: item in the
+ * Window menu Command-M when it has no shortcut.
+ */
+- (void) doMinimize:(id)sender
+{
+    [[cocoaView window] performMiniaturize:sender];
 }
 
 - (void) setFullGrab:(id)sender
@@ -1983,7 +1993,7 @@ static void create_initial_menus(void)
 
     // Window menu
     menu = [[NSMenu alloc] initWithTitle:@"Window"];
-    [menu addItem: [[[NSMenuItem alloc] initWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@""] autorelease]]; // Miniaturize
+    [menu addItem: [[[NSMenuItem alloc] initWithTitle:@"Minimize" action:@selector(doMinimize:) keyEquivalent:@""] autorelease]]; // Miniaturize
     menuItem = [[[NSMenuItem alloc] initWithTitle:@"Window" action:nil keyEquivalent:@""] autorelease];
     [menuItem setSubmenu:menu];
     [[NSApp mainMenu] addItem:menuItem];
