@@ -111,8 +111,6 @@ static QemuCocoaPasteboardTypeOwner *cbowner;
 @interface QemuCGLLayer : CAOpenGLLayer
 @end
 
-/* Consumed on the QEMU IO thread, re-armed from the Cocoa main thread by
- * drawFrame: every access must be atomic. */
 static bool gl_dirty;
 static uint32_t gl_scanout_id;
 static bool gl_scanout_y0_top;
@@ -120,6 +118,55 @@ static QEMUGLContext gl_view_ctx;
 
 #ifdef CONFIG_EGL
 static EGLSurface egl_surface;
+#endif
+
+#ifdef USE_METAL
+/*
+ * Frames of a Metal scanout reach the window through a thread of their own.
+ *
+ * [CAMetalLayer nextDrawable] waits for the display whenever the layer's
+ * drawables are all in use, which a guest that draws faster than the display
+ * refreshes makes the normal case.  Only this thread may wait there: the main
+ * thread answers events, and the I/O thread runs the devices.
+ *
+ * The I/O thread leaves the newest frame here and never waits.  A frame that
+ * was not taken yet is replaced, so at most one is pending, and the last one
+ * is always shown.
+ *
+ * What the display takes paces the guest.  It may be one frame ahead: while
+ * one waits for the display, it can draw a newer one in the other buffer, and
+ * that one is shown instead.  The device then holds the flush of the newer
+ * frame until the display has copied it (graphic_hw_gl_taken), so no buffer
+ * is drawn into that is still to be shown.
+ */
+static struct {
+    QemuThread thread;
+    QEMUBH *taken_bh;
+    Notifier exit;
+    CAMetalLayer *layer;
+    id<MTLCommandQueue> queue;
+
+    QemuMutex lock;
+    QemuCond wake;
+    /* Guarded by lock */
+    bool stop;
+    id<MTLTexture> texture;     /* what the guest scans out, and its part */
+    MTLOrigin origin;
+    MTLSize size;
+    uint64_t given, taken, copied;  /* frames of the guest, by number */
+    uint64_t sent, shown;       /* frames on their way to the glass */
+    int64_t sent_ms;
+    int period_ms;              /* of the display's refresh */
+    int most_on_the_way;
+    unsigned layout, laid_out;  /* the layer fits when they are equal */
+
+    /* Used by the I/O thread, under the BQL */
+    bool active;
+    MTLSize layout_size;
+    MTLPixelFormat layout_format;
+    QemuConsole *con;
+    int64_t given_ms;
+} presenter;
 #endif
 
 static void cocoa_gl_switch(DisplayChangeListener *dcl,
@@ -312,16 +359,242 @@ typedef NS_ENUM(NSInteger, QemuCocoaViewScanout) {
 #ifdef USE_METAL
 @property (nonatomic,readonly) CAMetalLayer* metalLayer;
 @property (nonatomic,readonly) id<MTLCommandQueue> commandQueue;
-@property (nonatomic,retain) id<MTLTexture> fbTexture;
-@property (nonatomic,assign) MTLOrigin fbOrigin;
-@property (nonatomic,assign) MTLSize fbSize;
 
-- (void)scanoutMetalTexture:(id<MTLTexture>)metalTexture origin:(MTLOrigin)origin size:(MTLSize)size;
-- (void)drawFrame;
+- (void)scanoutMetalSize:(MTLSize)size format:(MTLPixelFormat)format;
 #endif
 @end
 
 QemuCocoaView *cocoaView;
+
+#ifdef USE_METAL
+static void presenter_set_period(double seconds)
+{
+    if (!presenter.layer) {
+        return;
+    }
+    WITH_QEMU_LOCK_GUARD(&presenter.lock) {
+        presenter.period_ms = ceil(1000 * seconds);
+        /*
+         * The window server shows a frame about two refreshes after it gets
+         * it.  Two frames on their way fill every refresh at 60 Hz, and a
+         * third would only be older when it is shown.  At 120 Hz the margin
+         * is half as long, and it takes three to miss none.
+         */
+        presenter.most_on_the_way = seconds > 0.012 ? 2 : 3;
+        qemu_cond_signal(&presenter.wake);
+    }
+}
+
+/* False if the frame is still pending: no drawable, or one that misfits. */
+static bool presenter_show(void)
+{
+    id<CAMetalDrawable> drawable = [presenter.layer nextDrawable];
+    id<MTLTexture> texture;
+    id<MTLCommandBuffer> commands;
+    id<MTLBlitCommandEncoder> blit;
+    MTLOrigin origin;
+    MTLSize size;
+    uint64_t frame, number;
+
+    if (!drawable) {
+        return false;
+    }
+
+    /* Only now, so that a frame which came during the wait is the one shown. */
+    WITH_QEMU_LOCK_GUARD(&presenter.lock) {
+        if (!presenter.texture || presenter.laid_out != presenter.layout ||
+            presenter.texture.pixelFormat != drawable.texture.pixelFormat ||
+            presenter.size.width != drawable.texture.width ||
+            presenter.size.height != drawable.texture.height) {
+            return false;
+        }
+        texture = [presenter.texture retain];
+        origin = presenter.origin;
+        size = presenter.size;
+        frame = presenter.taken = presenter.given;
+        number = ++presenter.sent;
+        presenter.sent_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    }
+
+    commands = [presenter.queue commandBuffer];
+    blit = [commands blitCommandEncoder];
+    [blit copyFromTexture:texture
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:origin
+               sourceSize:size
+                toTexture:drawable.texture
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:(MTLOrigin){0, 0, 0}];
+    [blit endEncoding];
+
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        WITH_QEMU_LOCK_GUARD(&presenter.lock) {
+            presenter.copied = MAX(presenter.copied, frame);
+        }
+        qemu_bh_schedule(presenter.taken_bh);
+    }];
+    [drawable addPresentedHandler:^(id<MTLDrawable> done) {
+        WITH_QEMU_LOCK_GUARD(&presenter.lock) {
+            presenter.shown = MAX(presenter.shown, number);
+            qemu_cond_signal(&presenter.wake);
+        }
+    }];
+    [commands presentDrawable:drawable];
+    [commands commit];
+    [texture release];
+    return true;
+}
+
+static void *presenter_run(void *opaque)
+{
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    qemu_mutex_lock(&presenter.lock);
+    while (!presenter.stop) {
+        bool shown;
+
+        if (presenter.given == presenter.taken || !presenter.texture ||
+            presenter.laid_out != presenter.layout) {
+            qemu_cond_wait(&presenter.wake, &presenter.lock);
+            continue;
+        }
+        if (presenter.sent - presenter.shown >= presenter.most_on_the_way) {
+            /*
+             * Every refresh shows one of them.  If this one did not, the
+             * window is covered or frames take longer than expected, and
+             * nextDrawable alone sets the pace.
+             */
+            int64_t left = presenter.sent_ms + presenter.period_ms +
+                           presenter.period_ms / 4 -
+                           qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+            if (left > 0) {
+                qemu_cond_timedwait(&presenter.wake, &presenter.lock, left);
+                continue;
+            }
+        }
+        qemu_mutex_unlock(&presenter.lock);
+        @autoreleasepool {
+            shown = presenter_show();
+        }
+        qemu_mutex_lock(&presenter.lock);
+        if (!shown && !presenter.stop) {
+            qemu_cond_timedwait(&presenter.wake, &presenter.lock,
+                                presenter.period_ms);
+        }
+    }
+    qemu_mutex_unlock(&presenter.lock);
+    return NULL;
+}
+
+/* True while the guest is more than one frame ahead of the display. */
+static bool presenter_ahead(void)
+{
+    QEMU_LOCK_GUARD(&presenter.lock);
+    return presenter.given - presenter.copied > 1;
+}
+
+/* I/O thread, under the BQL */
+static void presenter_taken(void *opaque)
+{
+    if (presenter.con && !presenter_ahead()) {
+        graphic_hw_gl_taken(presenter.con);
+    }
+}
+
+/* I/O thread, under the BQL: the scanout has a new frame. */
+static void presenter_give(QemuConsole *con)
+{
+    presenter.con = con;
+    presenter.given_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    WITH_QEMU_LOCK_GUARD(&presenter.lock) {
+        presenter.given++;
+        qemu_cond_signal(&presenter.wake);
+    }
+}
+
+/* I/O thread, under the BQL: a covered window must not stop the guest. */
+static void presenter_check_overdue(void)
+{
+    if (presenter.con &&
+        qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - presenter.given_ms > 100) {
+        graphic_hw_gl_taken(presenter.con);
+    }
+}
+
+/* I/O thread, under the BQL */
+static void presenter_scanout(id<MTLTexture> texture, MTLOrigin origin,
+                              MTLSize size)
+{
+    MTLPixelFormat format = texture.pixelFormat;
+    bool same = presenter.active && presenter.layout_format == format &&
+                presenter.layout_size.width == size.width &&
+                presenter.layout_size.height == size.height;
+    unsigned layout;
+
+    WITH_QEMU_LOCK_GUARD(&presenter.lock) {
+        [texture retain];
+        [presenter.texture release];
+        presenter.texture = texture;
+        presenter.origin = origin;
+        presenter.size = size;
+        layout = same ? presenter.layout : ++presenter.layout;
+    }
+    if (same) {
+        return;
+    }
+
+    presenter.active = true;
+    presenter.layout_format = format;
+    presenter.layout_size = size;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [cocoaView scanoutMetalSize:size format:format];
+        WITH_QEMU_LOCK_GUARD(&presenter.lock) {
+            presenter.laid_out = layout;
+            qemu_cond_signal(&presenter.wake);
+        }
+    });
+}
+
+/* I/O thread, under the BQL */
+static void presenter_disable(void)
+{
+    if (!presenter.active) {
+        return;
+    }
+    presenter.active = false;
+    WITH_QEMU_LOCK_GUARD(&presenter.lock) {
+        [presenter.texture release];
+        presenter.texture = nil;
+        presenter.taken = presenter.copied = presenter.given;
+    }
+    presenter_taken(NULL);
+}
+
+static void presenter_exit(Notifier *notifier, void *data)
+{
+    WITH_QEMU_LOCK_GUARD(&presenter.lock) {
+        presenter.stop = true;
+        qemu_cond_signal(&presenter.wake);
+    }
+    qemu_thread_join(&presenter.thread);
+}
+
+static void presenter_start(CAMetalLayer *layer, id<MTLCommandQueue> queue)
+{
+    presenter.layer = layer;
+    presenter.queue = queue;
+    presenter.taken_bh = qemu_bh_new(presenter_taken, NULL);
+    qemu_mutex_init(&presenter.lock);
+    qemu_cond_init(&presenter.wake);
+    presenter_set_period(1.0 / 60);
+    qemu_thread_create(&presenter.thread, "present", presenter_run, NULL,
+                       QEMU_THREAD_JOINABLE);
+    presenter.exit.notify = presenter_exit;
+    qemu_add_exit_notifier(&presenter.exit);
+}
+#endif
 
 static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEventRef cgEvent, void *userInfo)
 {
@@ -420,7 +693,6 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     [_glLayer release];
 #endif
 #ifdef USE_METAL
-    [_fbTexture release];
     [_commandQueue release];
     [_metalLayer release];
 #endif
@@ -685,7 +957,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         }
         [self.glLayer setContentsScale:[[self window] backingScaleFactor]];
 #ifdef USE_METAL
-        [self.metalLayer setContentsScale:[[self window] backingScaleFactor]];
+        [self layoutMetalLayer];
 #endif
 #endif
     } else {
@@ -724,6 +996,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
             if (!(period.flags & kCVTimeIsIndefinite)) {
                 update_displaychangelistener(&dcl,
                                              1000 * period.timeValue / period.timeScale);
+#ifdef USE_METAL
+                presenter_set_period((double)period.timeValue / period.timeScale);
+#endif
                 info.refresh_rate = (int64_t)1000 * period.timeScale / period.timeValue;
             }
         }
@@ -1319,9 +1594,6 @@ static bool is_full_screen_shortcut(NSEvent *event)
 #endif
 #ifdef USE_METAL
         [self.metalLayer removeFromSuperlayer];
-        if (scanout != QemuCocoaViewScanoutMetal) {
-            self.fbTexture = nil;
-        }
 #endif
         switch (scanout) {
 #ifdef CONFIG_OPENGL
@@ -1342,74 +1614,40 @@ static bool is_full_screen_shortcut(NSEvent *event)
 }
 
 #ifdef USE_METAL
-- (void)scanoutMetalTexture:(id<MTLTexture>)metalTexture origin:(MTLOrigin)origin size:(MTLSize)size
+/* One pixel of the scanout is one pixel of the screen the window is on. */
+- (void)layoutMetalLayer
 {
-    COCOA_DEBUG("QemuCocoaView: scanoutMetalTexture(%p) origin:(%d, %d) size:(%d, %d)\n",
-                metalTexture, origin.x, origin.y, size.width, size.height);
-    self.fbTexture = metalTexture;
-    self.fbOrigin = origin;
-    self.fbSize = size;
+    CGFloat scale = self.window.backingScaleFactor;
+    CGSize size = self.metalLayer.drawableSize;
+    CGRect frame;
 
-    if (metalTexture) {
-        CGFloat scale = self.window.backingScaleFactor;
-        CGRect frame = CGRectMake(0, 0, size.width / scale, size.height / scale);
-        CGSize drawableSize = CGSizeMake(size.width, size.height);
-        /*
-         * A guest may re-emit SET_SCANOUT_BLOB for every scanned-out frame, so
-         * this method can run at frame rate.  Assigning drawableSize or
-         * pixelFormat discards the layer's drawable pool, which starves
-         * nextDrawable in drawFrame, so only touch the layer when a parameter
-         * actually changed.
-         */
-        if (self.metalLayer.contentsScale != scale ||
-            self.metalLayer.pixelFormat != metalTexture.pixelFormat ||
-            !CGRectEqualToRect(self.metalLayer.frame, frame) ||
-            !CGSizeEqualToSize(self.metalLayer.drawableSize, drawableSize)) {
-            self.metalLayer.contentsScale = scale;
-            self.metalLayer.pixelFormat = metalTexture.pixelFormat;
-            self.metalLayer.frame = frame;
-            self.metalLayer.drawableSize = drawableSize;
-        }
-        self.scanout = QemuCocoaViewScanoutMetal;
+    if (!self.metalLayer || !scale) {
+        return;
+    }
+    frame = CGRectMake(0, 0, size.width / scale, size.height / scale);
+    if (self.metalLayer.contentsScale != scale) {
+        self.metalLayer.contentsScale = scale;
+    }
+    if (!CGRectEqualToRect(self.metalLayer.frame, frame)) {
+        self.metalLayer.frame = frame;
     }
 }
 
-- (void)drawFrame
+- (void)scanoutMetalSize:(MTLSize)size format:(MTLPixelFormat)format
 {
-    @autoreleasepool {
-        if (!self.fbTexture) {
-            return;
-        }
-        id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable];
-        if (!drawable) {
-            /*
-             * The refresh that dispatched us already consumed gl_dirty, so
-             * re-arm it to retry on the next tick.  Otherwise the frame is
-             * dropped and the display keeps the stale image until the guest
-             * flushes again.
-             */
-            qatomic_set(&gl_dirty, true);
-            return;
-        }
+    CGSize drawableSize = CGSizeMake(size.width, size.height);
 
-        id<MTLCommandBuffer> commandBuffer = [self.commandQueue commandBuffer];
-        id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
-
-        [blit copyFromTexture:self.fbTexture
-                  sourceSlice:0
-                  sourceLevel:0
-                 sourceOrigin:self.fbOrigin
-                   sourceSize:self.fbSize
-                    toTexture:drawable.texture
-             destinationSlice:0
-             destinationLevel:0
-            destinationOrigin:(MTLOrigin){0,0,0}];
-
-        [blit endEncoding];
-
-        [commandBuffer presentDrawable:drawable];
-        [commandBuffer commit];
+    COCOA_DEBUG("QemuCocoaView: scanoutMetalSize:(%d, %d)\n",
+                (int)size.width, (int)size.height);
+    /* Assigning either discards the layer's drawables, even when unchanged. */
+    if (self.metalLayer.pixelFormat != format) {
+        self.metalLayer.pixelFormat = format;
     }
+    if (!CGSizeEqualToSize(self.metalLayer.drawableSize, drawableSize)) {
+        self.metalLayer.drawableSize = drawableSize;
+    }
+    [self layoutMetalLayer];
+    self.scanout = QemuCocoaViewScanoutMetal;
 }
 #endif
 
@@ -1557,6 +1795,7 @@ static bool is_full_screen_shortcut(NSEvent *event)
 
 - (void)windowDidChangeScreen:(NSNotification *)notification
 {
+    [cocoaView updateScale];
     [cocoaView updateUIInfo];
 }
 
@@ -2381,7 +2620,7 @@ static void cocoa_gl_update(DisplayChangeListener *dcl,
 {
     with_gl_view_ctx(^{
         surface_gl_update_texture(dgc.gls, surface, x, y, w, h);
-        qatomic_set(&gl_dirty, true);
+        gl_dirty = true;
     });
 }
 
@@ -2394,7 +2633,7 @@ static void cocoa_gl_switch(DisplayChangeListener *dcl,
     });
 
     cocoa_switch(dcl, new_surface);
-    qatomic_set(&gl_dirty, true);
+    gl_dirty = true;
 }
 
 static void cocoa_gl_render(void)
@@ -2420,15 +2659,21 @@ static void cocoa_gl_refresh(DisplayChangeListener *dcl)
 {
     cocoa_refresh(dcl);
 
-    if (qatomic_xchg(&gl_dirty, false)) {
-#ifdef CONFIG_EGL
 #ifdef USE_METAL
-        if (cocoaView.scanout == QemuCocoaViewScanoutMetal) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [cocoaView drawFrame];
-            });
-        } else
+    if (presenter.active) {
+        /* A scanout that was set and never flushed is shown as well. */
+        if (gl_dirty) {
+            gl_dirty = false;
+            presenter_give(dcl->con);
+        }
+        presenter_check_overdue();
+        return;
+    }
 #endif
+
+    if (gl_dirty) {
+        gl_dirty = false;
+#ifdef CONFIG_EGL
         if (egl_surface) {
             with_gl_view_ctx(^{
                 cocoa_gl_render();
@@ -2449,7 +2694,10 @@ static void cocoa_gl_refresh(DisplayChangeListener *dcl)
 static void cocoa_gl_scanout_disable(DisplayChangeListener *dcl)
 {
     gl_scanout_id = 0;
-    qatomic_set(&gl_dirty, true);
+    gl_dirty = true;
+#ifdef USE_METAL
+    presenter_disable();
+#endif
     dispatch_async(dispatch_get_main_queue(), ^{
         cocoaView.scanout = QemuCocoaViewScanoutNone;
     });
@@ -2466,19 +2714,18 @@ static void cocoa_gl_scanout_texture(DisplayChangeListener *dcl,
 {
     gl_scanout_id = backing_id;
     gl_scanout_y0_top = backing_y_0_top;
-    qatomic_set(&gl_dirty, true);
+    gl_dirty = true;
 #ifdef USE_METAL
-    if (native.type == SCANOUT_TEXTURE_NATIVE_TYPE_METAL) {
-        id<MTLTexture> mtlTexture = [(id<MTLTexture>)native.handle retain];
-        MTLOrigin mtlOrigin = MTLOriginMake(x, y, 0);
-        MTLSize mtlSize = MTLSizeMake(w, h, 1);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [cocoaView scanoutMetalTexture:mtlTexture origin:mtlOrigin size:mtlSize];
-            [mtlTexture release];
-        });
+    if (native.type == SCANOUT_TEXTURE_NATIVE_TYPE_METAL && native.handle &&
+        presenter.layer) {
+        presenter_scanout((id<MTLTexture>)native.handle,
+                          MTLOriginMake(x, y, 0), MTLSizeMake(w, h, 1));
     } else
 #endif
     {
+#ifdef USE_METAL
+        presenter_disable();
+#endif
         dispatch_async(dispatch_get_main_queue(), ^{
             CGFloat scale = cocoaView.window.backingScaleFactor;
             cocoaView.glLayer.contentsScale = scale;
@@ -2492,8 +2739,22 @@ static void cocoa_gl_scanout_flush(DisplayChangeListener *dcl,
                                    uint32_t x, uint32_t y,
                                    uint32_t w, uint32_t h)
 {
-    qatomic_set(&gl_dirty, true);
+#ifdef USE_METAL
+    if (presenter.active) {
+        gl_dirty = false;
+        presenter_give(dcl->con);
+        return;
+    }
+#endif
+    gl_dirty = true;
 }
+
+#ifdef USE_METAL
+static bool cocoa_gl_update_pending(DisplayChangeListener *dcl)
+{
+    return presenter.active && presenter_ahead();
+}
+#endif
 
 static const DisplayChangeListenerOps dcl_gl_ops = {
     .dpy_name               = "cocoa-gl",
@@ -2507,6 +2768,9 @@ static const DisplayChangeListenerOps dcl_gl_ops = {
     .dpy_gl_scanout_disable = cocoa_gl_scanout_disable,
     .dpy_gl_scanout_texture = cocoa_gl_scanout_texture,
     .dpy_gl_update          = cocoa_gl_scanout_flush,
+#ifdef USE_METAL
+    .dpy_gl_update_pending  = cocoa_gl_update_pending,
+#endif
 };
 
 static bool cocoa_gl_is_compatible_dcl(DisplayGLCtx *dgc,
@@ -2591,6 +2855,12 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
 #endif
             cocoa_gl_make_context_current(&dgc, gl_view_ctx);
         }
+
+#ifdef USE_METAL
+        if (cocoaView.metalLayer) {
+            presenter_start(cocoaView.metalLayer, cocoaView.commandQueue);
+        }
+#endif
 
         dgc.gls = qemu_gl_init_shader();
         dcl.ops = &dcl_gl_ops;

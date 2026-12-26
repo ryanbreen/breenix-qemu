@@ -144,11 +144,15 @@ struct virtio_gpu_ctrl_command {
     bool suspended;
     /*
      * Set if process_cmd took ownership of the command to complete it later
-     * (a mapped blob's teardown waits for the memory region to finalize):
+     * (a mapped blob's teardown waits for the memory region to finalize, a
+     * flush for the display to take its frame):
      * it leaves cmdq without a response and without blocking the queue.
      */
     bool deferred;
     QTAILQ_ENTRY(virtio_gpu_ctrl_command) next;
+    /* In held: next is still the link in cmdq while it is added. */
+    QTAILQ_ENTRY(virtio_gpu_ctrl_command) held;
+    uint32_t held_resource;
 };
 
 /* virtqueue_pop() does not zero the element, so every popper must reset
@@ -187,6 +191,7 @@ struct VirtIOGPUBaseClass {
     VirtioDeviceClass parent;
 
     void (*gl_flushed)(VirtIOGPUBase *g);
+    void (*gl_taken)(VirtIOGPUBase *g);
 };
 
 #define VIRTIO_GPU_BASE_PROPERTIES(_state, _conf)                       \
@@ -293,6 +298,12 @@ struct VirtIOGPUGL {
     /* Hostmem regions whose MemoryRegion finalized; cmdq_resume_bh finishes
      * their unmap (and any deferred unref) on the main loop. */
     QTAILQ_HEAD(, virtio_gpu_virgl_hostmem_region) unmap_done_list;
+
+    /*
+     * Fenced flushes whose frame the display has not taken yet, and the
+     * reads of those frames that followed.
+     */
+    QTAILQ_HEAD(, virtio_gpu_ctrl_command) held;
 
     QEMUBH *async_fence_bh;
     QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq;
@@ -437,6 +448,7 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
                                   struct virtio_gpu_ctrl_command *cmd);
 void virtio_gpu_virgl_fence_poll(VirtIOGPU *g);
 void virtio_gpu_virgl_reset_scanout(VirtIOGPU *g);
+void virtio_gpu_virgl_answer_held(VirtIOGPU *g);
 void virtio_gpu_virgl_reset(VirtIOGPU *g);
 void virtio_gpu_virgl_resource_destroy(VirtIOGPU *g,
                                        struct virtio_gpu_simple_resource *res,

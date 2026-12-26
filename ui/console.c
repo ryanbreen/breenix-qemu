@@ -197,6 +197,13 @@ void graphic_hw_gl_block(QemuConsole *con, bool block)
     }
 }
 
+void graphic_hw_gl_taken(QemuConsole *con)
+{
+    if (con->hw_ops->gl_taken) {
+        con->hw_ops->gl_taken(con->hw);
+    }
+}
+
 int qemu_console_get_window_id(QemuConsole *con)
 {
     return con->window_id;
@@ -1176,6 +1183,19 @@ void dpy_gl_update(QemuConsole *con,
         }
     }
     graphic_hw_gl_block(con, false);
+}
+
+bool dpy_gl_update_pending(QemuConsole *con)
+{
+    DisplayChangeListener *dcl;
+
+    QLIST_FOREACH(dcl, &con->ds->listeners, next) {
+        if (con == dcl->con && dcl->ops->dpy_gl_update_pending &&
+            dcl->ops->dpy_gl_update_pending(dcl)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /***********************************************************/

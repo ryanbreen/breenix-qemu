@@ -125,6 +125,17 @@ virtio_gpu_gl_flushed(void *opaque)
 }
 
 static void
+virtio_gpu_gl_taken(void *opaque)
+{
+    VirtIOGPUBase *g = opaque;
+    VirtIOGPUBaseClass *vgc = VIRTIO_GPU_BASE_GET_CLASS(g);
+
+    if (vgc->gl_taken) {
+        vgc->gl_taken(g);
+    }
+}
+
+static void
 virtio_gpu_gl_block(void *opaque, bool block)
 {
     VirtIOGPUBase *g = opaque;
@@ -165,6 +176,7 @@ static const GraphicHwOps virtio_gpu_ops = {
     .text_update = virtio_gpu_text_update,
     .ui_info = virtio_gpu_ui_info,
     .gl_block = virtio_gpu_gl_block,
+    .gl_taken = virtio_gpu_gl_taken,
 };
 
 bool
