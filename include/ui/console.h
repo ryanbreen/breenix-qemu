@@ -285,6 +285,12 @@ typedef struct DisplayChangeListenerOps {
     /* required if GL */
     void (*dpy_gl_update)(DisplayChangeListener *dcl,
                           uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    /*
+     * optional: true if the guest should wait for the display before it draws
+     * more, after the last dpy_gl_update.  A display that ever returns true
+     * must call graphic_hw_gl_taken() once the guest may go on.
+     */
+    bool (*dpy_gl_update_pending)(DisplayChangeListener *dcl);
 
 } DisplayChangeListenerOps;
 
@@ -362,6 +368,7 @@ void dpy_gl_release_dmabuf(QemuConsole *con,
                            QemuDmaBuf *dmabuf);
 void dpy_gl_update(QemuConsole *con,
                    uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+bool dpy_gl_update_pending(QemuConsole *con);
 
 QEMUGLContext dpy_gl_ctx_create(QemuConsole *con,
                                 QEMUGLParams *params);
@@ -393,6 +400,7 @@ typedef struct GraphicHwOps {
     void (*text_update)(void *opaque, console_ch_t *text);
     void (*ui_info)(void *opaque, uint32_t head, QemuUIInfo *info);
     void (*gl_block)(void *opaque, bool block);
+    void (*gl_taken)(void *opaque); /* optional */
 } GraphicHwOps;
 
 QemuConsole *graphic_console_init(DeviceState *dev, uint32_t head,
@@ -408,6 +416,8 @@ void graphic_hw_update_done(QemuConsole *con);
 void graphic_hw_invalidate(QemuConsole *con);
 void graphic_hw_text_update(QemuConsole *con, console_ch_t *chardata);
 void graphic_hw_gl_block(QemuConsole *con, bool block);
+/* The guest may draw again: see dpy_gl_update_pending */
+void graphic_hw_gl_taken(QemuConsole *con);
 
 void qemu_console_early_init(void);
 

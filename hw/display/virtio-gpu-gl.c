@@ -249,6 +249,11 @@ static void virtio_gpu_gl_flushed(VirtIOGPUBase *b)
     virtio_gpu_gl_schedule(g, renderer_process_cmdq, g);
 }
 
+static void virtio_gpu_gl_taken(VirtIOGPUBase *b)
+{
+    virtio_gpu_virgl_answer_held(VIRTIO_GPU(b));
+}
+
 static void virtio_gpu_gl_ctrl_work(void *opaque)
 {
     VirtIODevice *vdev = VIRTIO_DEVICE(opaque);
@@ -317,6 +322,18 @@ static void virtio_gpu_gl_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
     virtio_gpu_gl_schedule(g, virtio_gpu_gl_ctrl_work, g);
 }
 
+/* The guest that sent these is gone, and with it the queue they came from. */
+static void virtio_gpu_gl_drop_held(VirtIOGPUGL *gl)
+{
+    struct virtio_gpu_ctrl_command *cmd, *tmp;
+
+    QTAILQ_FOREACH_SAFE(cmd, &gl->held, held, tmp) {
+        QTAILQ_REMOVE(&gl->held, cmd, held);
+        virtqueue_detach_element(cmd->vq, &cmd->elem, 0);
+        g_free(cmd);
+    }
+}
+
 static void virtio_gpu_gl_reset_main(void *opaque)
 {
     VirtIODevice *vdev = opaque;
@@ -324,6 +341,7 @@ static void virtio_gpu_gl_reset_main(void *opaque)
     VirtIOGPUGL *gl = VIRTIO_GPU_GL(vdev);
 
     renderer_quiesce();
+    virtio_gpu_gl_drop_held(gl);
     virtio_gpu_reset(vdev);
 
     /*
@@ -396,6 +414,7 @@ static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)
     g->parent_obj.conf.flags |= (1 << VIRTIO_GPU_FLAG_VIRGL_ENABLED);
     g->capset_ids = virtio_gpu_virgl_get_capsets(g);
     VIRTIO_GPU_BASE(g)->virtio_config.num_capsets = g->capset_ids->len;
+    QTAILQ_INIT(&VIRTIO_GPU_GL(g)->held);
 
 #if VIRGL_VERSION_MAJOR >= 1
     g->parent_obj.conf.flags |= 1 << VIRTIO_GPU_FLAG_CONTEXT_INIT_ENABLED;
@@ -419,6 +438,7 @@ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
     VirtIOGPUGL *gl = VIRTIO_GPU_GL(qdev);
 
     renderer_quiesce();
+    virtio_gpu_gl_drop_held(gl);
     if (gl->renderer_state >= RS_INITED) {
         virtio_gpu_virgl_reset_scanout(g);
         /* Stop renderer fence producers while their BHs are still alive. */
@@ -461,6 +481,7 @@ static void virtio_gpu_gl_class_init(ObjectClass *klass, void *data)
     VirtIOGPUClass *vgc = VIRTIO_GPU_CLASS(klass);
 
     vbc->gl_flushed = virtio_gpu_gl_flushed;
+    vbc->gl_taken = virtio_gpu_gl_taken;
     vgc->schedule = virtio_gpu_gl_schedule;
     vgc->handle_ctrl = virtio_gpu_gl_handle_ctrl;
     vgc->process_cmd = virtio_gpu_virgl_process_cmd;

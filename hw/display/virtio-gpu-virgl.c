@@ -780,10 +780,19 @@ static void virtio_gpu_rect_update(VirtIOGPU *g, int idx, int x, int y,
     dpy_gl_update(g->parent_obj.scanout[idx].con, x, y, width, height);
 }
 
+static void virgl_hold(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd,
+                       uint32_t resource_id)
+{
+    cmd->deferred = true;
+    cmd->held_resource = resource_id;
+    QTAILQ_INSERT_TAIL(&VIRTIO_GPU_GL(g)->held, cmd, held);
+}
+
 static void virgl_cmd_resource_flush(VirtIOGPU *g,
                                      struct virtio_gpu_ctrl_command *cmd)
 {
     struct virtio_gpu_resource_flush rf;
+    bool pending = false;
     int i;
 
     VIRTIO_GPU_FILL_CMD(rf);
@@ -795,6 +804,33 @@ static void virgl_cmd_resource_flush(VirtIOGPU *g,
             continue;
         }
         virtio_gpu_rect_update(g, i, rf.r.x, rf.r.y, rf.r.width, rf.r.height);
+        pending |= g->parent_obj.scanout[i].con &&
+                   dpy_gl_update_pending(g->parent_obj.scanout[i].con);
+    }
+
+    /*
+     * The fence of a flush tells the guest that its frame has been presented
+     * and that it may draw the next one, into its other buffer.  If that
+     * would put it too far ahead, answer when the display has caught up: the
+     * display then paces the guest, and has copied the other buffer.  A guest
+     * that draws into the buffer it just flushed can tear that frame, which
+     * its next flush repairs.
+     */
+    if (pending && (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE)) {
+        virgl_hold(g, cmd, rf.resource_id);
+    }
+}
+
+void virtio_gpu_virgl_answer_held(VirtIOGPU *g)
+{
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+    struct virtio_gpu_ctrl_command *cmd, *tmp;
+
+    QTAILQ_FOREACH_SAFE(cmd, &gl->held, held, tmp) {
+        QTAILQ_REMOVE(&gl->held, cmd, held);
+        trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
+        virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+        g_free(cmd);
     }
 }
 
@@ -976,6 +1012,7 @@ virgl_cmd_transfer_from_host_3d(VirtIOGPU *g,
                                 struct virtio_gpu_ctrl_command *cmd)
 {
     struct virtio_gpu_transfer_host_3d tf3d;
+    struct virtio_gpu_ctrl_command *flush;
 
     VIRTIO_GPU_FILL_CMD(tf3d);
     trace_virtio_gpu_cmd_res_xfer_fromh_3d(tf3d.resource_id);
@@ -987,6 +1024,20 @@ virgl_cmd_transfer_from_host_3d(VirtIOGPU *g,
                                      tf3d.layer_stride,
                                      (struct virgl_box *)&tf3d.box,
                                      tf3d.offset, NULL, 0);
+
+    /*
+     * Commands on one resource complete in order.  A guest that reads its
+     * frame back to learn when its flush is done would otherwise read again
+     * and again until the display takes the frame.
+     */
+    if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE) {
+        QTAILQ_FOREACH(flush, &VIRTIO_GPU_GL(g)->held, held) {
+            if (flush->held_resource == tf3d.resource_id) {
+                virgl_hold(g, cmd, tf3d.resource_id);
+                break;
+            }
+        }
+    }
 }
 
 
