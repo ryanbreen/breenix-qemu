@@ -3,6 +3,8 @@
 #define BREENIX_VIRGL_RPC_H
 void virtio_gpu_renderer_call(void (*fn)(void *), void *arg);
 void virtio_gpu_renderer_flush(void);
+void virtio_gpu_renderer_use_ctx_0(bool use);
+void virtio_gpu_renderer_flush_soon(bool more);
 void virtio_gpu_renderer_release_handle(enum virgl_renderer_native_handle_type type, virgl_renderer_native_handle handle);
 typedef struct { void *cookie; } brpc_cleanup_args;
 static inline void brpc_cleanup_run(void *opaque) {

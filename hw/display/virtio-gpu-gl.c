@@ -42,12 +42,19 @@ static Coroutine *renderer_co;
 static GQueue renderer_events = G_QUEUE_INIT;
 static bool renderer_quiescing;
 static Notifier renderer_exit_notifier;
+/* The next call wants context 0: it goes along with that call. */
+static bool renderer_ctx_0;
+/* Commands came that nothing has looked at. */
+static bool renderer_behind;
+/* A fence waits for the next flush.  Written during a call, read after it. */
+static bool renderer_owes_flush;
 EGLContext breenix_renderer_share;
 
 typedef struct RendererCall {
     BRWJob job;
     Coroutine *co;
     bool done;
+    bool ctx_0;
     void (*fn)(void *);
     void *arg;
 } RendererCall;
@@ -71,6 +78,9 @@ static void renderer_run_call(void *opaque)
 {
     RendererCall *call = opaque;
     assert(!bql_locked());
+    if (call->ctx_0) {
+        virgl_renderer_force_ctx_0();
+    }
     call->fn(call->arg);
 }
 
@@ -83,6 +93,17 @@ static void renderer_retire_call(void *opaque)
     }
 }
 
+/* Each call costs two wake-ups of a thread, so one that only selects a context
+ * waits for the next. */
+void virtio_gpu_renderer_use_ctx_0(bool use)
+{
+    if (renderer_worker) {
+        renderer_ctx_0 = use;
+    } else if (use) {
+        virgl_renderer_force_ctx_0();
+    }
+}
+
 void virtio_gpu_renderer_call(void (*fn)(void *), void *arg)
 {
     RendererCall call = { .fn = fn, .arg = arg };
@@ -91,6 +112,8 @@ void virtio_gpu_renderer_call(void (*fn)(void *), void *arg)
         return;
     }
     assert(bql_locked());
+    call.ctx_0 = renderer_ctx_0;
+    renderer_ctx_0 = false;
     call.job = (BRWJob){ renderer_run_call, renderer_retire_call, &call };
     call.co = qemu_in_coroutine() ? qemu_coroutine_self() : NULL;
     brw_submit(renderer_worker, &call.job);
@@ -147,13 +170,38 @@ void virtio_gpu_renderer_flush(void)
     virtio_gpu_renderer_call(renderer_flush, NULL);
 }
 
+/*
+ * On the renderer thread: send what is drawn, with its fence, to the GPU, now
+ * or together with the commands that wait behind it.  Each time costs the
+ * device's driver a command buffer.  A switch to another context sends it too,
+ * and renderer_dispatch does when nothing else came.
+ */
+void virtio_gpu_renderer_flush_soon(bool more)
+{
+    renderer_owes_flush = more || qatomic_read(&renderer_behind);
+    if (!renderer_owes_flush) {
+        glFlush();
+    }
+}
+
+static void renderer_flush_owed(void *opaque G_GNUC_UNUSED)
+{
+    renderer_owes_flush = false;
+    glFlush();
+}
+
 static void coroutine_fn renderer_dispatch(void *opaque G_GNUC_UNUSED)
 {
     RendererEvent *event;
-    while ((event = g_queue_pop_head(&renderer_events))) {
-        event->fn(event->arg);
-        g_free(event);
-    }
+    do {
+        while ((event = g_queue_pop_head(&renderer_events))) {
+            event->fn(event->arg);
+            g_free(event);
+        }
+        if (renderer_owes_flush) {
+            virtio_gpu_renderer_call(renderer_flush_owed, NULL);
+        }
+    } while (!g_queue_is_empty(&renderer_events));
     renderer_co = NULL;
 }
 
@@ -287,6 +335,7 @@ static void virtio_gpu_gl_ctrl_work(void *opaque)
     if (renderer_quiescing) {
         return;
     }
+    qatomic_set(&renderer_behind, false);
     cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
     while (cmd) {
         virtio_gpu_ctrl_cmd_init(cmd, vq);
@@ -319,6 +368,7 @@ static void virtio_gpu_gl_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
         renderer_worker->execute = breenix_renderer_invoke;
 #endif
     }
+    qatomic_set(&renderer_behind, true);
     virtio_gpu_gl_schedule(g, virtio_gpu_gl_ctrl_work, g);
 }
 

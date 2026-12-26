@@ -50,7 +50,8 @@ static void qemu_add_exit_notifier(Notifier *notifier) { (void)notifier; }
 static BRW *renderer_worker;
 static QEMUBH *renderer_done_bh;
 static Coroutine *renderer_co;
-static bool renderer_quiescing, engaged;
+static bool renderer_quiescing, renderer_behind, engaged;
+#define qatomic_set(p, v) (*(p) = (v))
 static int self_token;
 static void *breenix_renderer_share;
 static void *qemu_egl_display = (void *)1;

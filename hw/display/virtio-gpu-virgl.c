@@ -25,6 +25,7 @@
 #define VIRGL_RENDERER_UNSTABLE_APIS
 #include <virglrenderer.h>
 #include "breenix-virgl-rpc.h"
+#include "breenix-render-call.h"
 extern EGLContext breenix_renderer_share;
 
 #define NATIVE_HANDLE_SUPPORT_VERSION (1)
@@ -900,7 +901,7 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
             cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
             return;
         }
-        virgl_renderer_force_ctx_0();
+        virtio_gpu_renderer_use_ctx_0(true);
         virtio_gpu_renderer_flush();
         qemu_console_resize(g->parent_obj.scanout[ss.scanout_id].con,
                             ss.r.width, ss.r.height);
@@ -916,6 +917,56 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
         dpy_gl_scanout_disable(g->parent_obj.scanout[ss.scanout_id].con);
     }
     g->parent_obj.scanout[ss.scanout_id].resource_id = ss.resource_id;
+}
+
+typedef struct {
+    VirtIOGPU *g;
+    void *buffer;               /* commands to submit first, or NULL */
+    uint32_t ctx_id;
+    int ndw;
+    bool fenced, reported, more;
+    uint32_t fence;
+} SubmitFenced;
+
+static void virgl_fence_reached(void *opaque, uint64_t fence);
+
+/* On the renderer thread: commands and their fence in one call. */
+static void virgl_submit_fenced_run(void *opaque)
+{
+    SubmitFenced *a = opaque;
+
+    if (a->buffer) {
+        virgl_renderer_submit_cmd(a->buffer, a->ctx_id, a->ndw);
+    }
+#ifdef CONFIG_DARWIN
+    if (a->fenced && breenix_renderer_share) {
+        a->reported = breenix_fence(qemu_egl_display, qemu_egl_angle_native_device,
+                                    virgl_fence_reached, a->g, a->fence);
+    }
+#endif
+    if (a->fenced && !a->reported) {
+        virgl_renderer_create_fence(a->fence, 0);
+    }
+    if (a->reported) {
+        virtio_gpu_renderer_flush_soon(a->more);
+    }
+}
+
+static void virgl_submit_fenced(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd,
+                                void *buffer, uint32_t ctx_id, int ndw)
+{
+    uint32_t flags = cmd->cmd_hdr.flags;
+    SubmitFenced a = {
+        .g = g, .buffer = buffer, .ctx_id = ctx_id, .ndw = ndw,
+        .fenced = (flags & VIRTIO_GPU_FLAG_FENCE) &&
+                  !(flags & VIRTIO_GPU_FLAG_INFO_RING_IDX),
+        .fence = cmd->cmd_hdr.fence_id,
+        .more = QTAILQ_NEXT(cmd, next) != NULL,
+    };
+
+    virtio_gpu_renderer_call(virgl_submit_fenced_run, &a);
+    cmd->fence_made = a.fenced;
+    cmd->fence_polled = a.fenced && !a.reported;
 }
 
 static void virgl_cmd_submit_3d(VirtIOGPU *g,
@@ -951,7 +1002,8 @@ static void virgl_cmd_submit_3d(VirtIOGPU *g,
         g->stats.bytes_3d += cs.size;
     }
 
-    virgl_renderer_submit_cmd(buf, cs.hdr.ctx_id, cs.size / 4);
+    trace_virtio_gpu_fence_ctrl(cmd->cmd_hdr.fence_id, cmd->cmd_hdr.type);
+    virgl_submit_fenced(g, cmd, buf, cs.hdr.ctx_id, cs.size / 4);
     if (!breenix_attest_submitted) {
         breenix_attest_submitted = g_hash_table_new(NULL, NULL);
     }
@@ -1486,7 +1538,9 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
 
     VIRTIO_GPU_FILL_CMD(cmd->cmd_hdr);
 
-    virgl_renderer_force_ctx_0();
+    /* These two select the context they name themselves. */
+    virtio_gpu_renderer_use_ctx_0(cmd->cmd_hdr.type != VIRTIO_GPU_CMD_SUBMIT_3D &&
+                                  cmd->cmd_hdr.type != VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE);
     switch (cmd->cmd_hdr.type) {
     case VIRTIO_GPU_CMD_CTX_CREATE:
         virgl_cmd_context_create(g, cmd);
@@ -1581,6 +1635,9 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
         virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
         return;
     }
+    if (cmd->fence_made) {
+        return;
+    }
 
     trace_virtio_gpu_fence_ctrl(cmd->cmd_hdr.fence_id, cmd->cmd_hdr.type);
 #if VIRGL_VERSION_MAJOR >= 1
@@ -1609,7 +1666,13 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
         return;
     }
 #endif
-    virgl_renderer_create_fence(cmd->cmd_hdr.fence_id, cmd->cmd_hdr.type);
+    if (cmd->cmd_hdr.type == VIRTIO_GPU_CMD_RESOURCE_FLUSH && breenix_renderer_share) {
+        /* It has waited for the drawing (virtio_gpu_renderer_flush). */
+        trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
+        virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+        return;
+    }
+    virgl_submit_fenced(g, cmd, NULL, 0, 0);
 }
 
 static void virgl_write_fence(void *opaque, uint32_t fence)
@@ -1669,6 +1732,9 @@ void virtio_gpu_virgl_reset_async_fences(VirtIOGPU *g)
     struct virtio_gpu_virgl_context_fence *f;
     VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
 
+#ifdef CONFIG_DARWIN
+    breenix_fences_forget();
+#endif
     while (!QSLIST_EMPTY(&gl->async_fenceq)) {
         f = QSLIST_FIRST(&gl->async_fenceq);
 
@@ -1744,6 +1810,12 @@ static void virgl_write_async_fence(void *opaque, uint32_t fence)
     VirtIOGPU *g = opaque;
 
     virtio_gpu_virgl_push_async_fence(g, 0, UINT32_MAX, fence);
+}
+
+/* On the thread that reports fences */
+static void virgl_fence_reached(void *opaque, uint64_t fence)
+{
+    virtio_gpu_virgl_push_async_fence(opaque, 0, UINT32_MAX, fence);
 }
 
 static void virgl_write_async_context_fence(void *opaque, uint32_t ctx_id,
@@ -1840,48 +1912,46 @@ static void virtio_gpu_print_stats(void *opaque)
     timer_mod(gl->print_stats, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000);
 }
 
+/* The period of the poll that the commands in hand need, or 0. */
+static int virtio_gpu_fence_poll_period(VirtIOGPU *g)
+{
+    struct virtio_gpu_ctrl_command *cmd;
+
+    if (!QTAILQ_EMPTY(&g->cmdq) ||
+        (!QTAILQ_EMPTY(&g->fenceq) && !VIRTIO_GPU_GL(g)->async_fence_enabled)) {
+        return 1;
+    }
+    /*
+     * A fence that virgl_renderer_poll() alone can discover waits at least
+     * this long, so the period is as short as a timer can be.  The others
+     * are reported (breenix_fence, or the render server's sync thread): for
+     * them the poll is only a watchdog.
+     */
+    QTAILQ_FOREACH(cmd, &g->fenceq, next) {
+        if (cmd->fence_polled) {
+            return 1;
+        }
+    }
+    return QTAILQ_EMPTY(&g->fenceq) ? 0 : 100;
+}
+
+static void virtio_gpu_fence_poll_arm(VirtIOGPU *g)
+{
+    int period_ms = virtio_gpu_fence_poll_period(g);
+
+    if (period_ms) {
+        timer_mod(VIRTIO_GPU_GL(g)->fence_poll,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + period_ms);
+    }
+}
+
 static void virtio_gpu_fence_poll_work(void *opaque)
 {
     VirtIOGPU *g = opaque;
-    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
 
     virgl_renderer_poll();
     virtio_gpu_process_cmdq(g);
-    if (!QTAILQ_EMPTY(&g->cmdq) || !QTAILQ_EMPTY(&g->fenceq)) {
-        /*
-         * Without async fencing, virgl_renderer_poll() is the only place a
-         * retired renderer fence is discovered, so this period is a hard
-         * floor under every guest operation that blocks on a fence -- keep
-         * it at the millisecond-timer granularity.
-         *
-         * With async fencing, ring (venus/neptune context) fences retire
-         * through the proxy sync thread and async_fence_bh; the poll's job
-         * shrinks to discovering vrend/global fences, which still retire
-         * only from virgl_renderer_poll() (vrend's async path is EGL-only
-         * and disabled here).  While only ring fences are pending, relax to
-         * a slow tick -- it still runs process_cmdq and catches any global
-         * fence that appears; virgl_renderer_poll() skips proxy contexts
-         * under ASYNC_FENCE_CB, so it cannot rescue a missed ring-fence
-         * wake (the sync thread's poll on the worker socket covers worker
-         * death instead).  Any pending global fence keeps the 1 ms rate.
-         */
-        uint64_t period_ms = 1;
-        if (gl->async_fence_enabled) {
-            struct virtio_gpu_ctrl_command *cmd;
-            bool poll_needed = !QTAILQ_EMPTY(&g->cmdq);
-            QTAILQ_FOREACH(cmd, &g->fenceq, next) {
-                if (!(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX)) {
-                    poll_needed = true;
-                    break;
-                }
-            }
-            if (!poll_needed) {
-                period_ms = 100;
-            }
-        }
-        timer_mod(gl->fence_poll,
-                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + period_ms);
-    }
+    virtio_gpu_fence_poll_arm(g);
 }
 
 static void virtio_gpu_fence_poll(void *opaque)
@@ -1891,7 +1961,11 @@ static void virtio_gpu_fence_poll(void *opaque)
 
 void virtio_gpu_virgl_fence_poll(VirtIOGPU *g)
 {
-    virtio_gpu_fence_poll(g);
+    if (virtio_gpu_fence_poll_period(g) == 1) {
+        virtio_gpu_fence_poll(g);
+    } else {
+        virtio_gpu_fence_poll_arm(g);
+    }
 }
 
 void virtio_gpu_virgl_reset_scanout(VirtIOGPU *g)

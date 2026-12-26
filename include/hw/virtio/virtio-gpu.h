@@ -149,6 +149,8 @@ struct virtio_gpu_ctrl_command {
      * it leaves cmdq without a response and without blocking the queue.
      */
     bool deferred;
+    bool fence_made;    /* with the command itself, in one call */
+    bool fence_polled;  /* only virgl_renderer_poll() can tell that it is reached */
     QTAILQ_ENTRY(virtio_gpu_ctrl_command) next;
     /* In held: next is still the link in cmdq while it is added. */
     QTAILQ_ENTRY(virtio_gpu_ctrl_command) held;
@@ -165,6 +167,7 @@ static inline void virtio_gpu_ctrl_cmd_init(struct virtio_gpu_ctrl_command *cmd,
     cmd->finished = false;
     cmd->suspended = false;
     cmd->deferred = false;
+    cmd->fence_made = cmd->fence_polled = false;
 }
 
 struct VirtIOGPUBase {
