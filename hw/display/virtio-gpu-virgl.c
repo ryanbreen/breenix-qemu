@@ -810,10 +810,11 @@ static void virgl_cmd_resource_flush(VirtIOGPU *g,
 
     /*
      * The fence of a flush tells the guest that its frame has been presented
-     * and that it may draw the next one, into the other buffer or this one.
-     * If that would put it too far ahead, answer when the display has copied
-     * the frame: the display then paces the guest, which never draws into a
-     * frame still to be shown.
+     * and that it may draw the next one, into its other buffer.  If that
+     * would put it too far ahead, answer when the display has caught up: the
+     * display then paces the guest, and has copied the other buffer.  A guest
+     * that draws into the buffer it just flushed can tear that frame, which
+     * its next flush repairs.
      */
     if (pending && (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE)) {
         virgl_hold(g, cmd, rf.resource_id);

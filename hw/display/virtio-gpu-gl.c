@@ -329,6 +329,7 @@ static void virtio_gpu_gl_drop_held(VirtIOGPUGL *gl)
 
     QTAILQ_FOREACH_SAFE(cmd, &gl->held, held, tmp) {
         QTAILQ_REMOVE(&gl->held, cmd, held);
+        virtqueue_detach_element(cmd->vq, &cmd->elem, 0);
         g_free(cmd);
     }
 }

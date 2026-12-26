@@ -136,8 +136,8 @@ static EGLSurface egl_surface;
  * What the display takes paces the guest.  It may be one frame ahead: while
  * one waits for the display, it can draw a newer one in the other buffer, and
  * that one is shown instead.  The device then holds the flush of the newer
- * frame until the display has copied it (graphic_hw_gl_taken), so no buffer
- * is drawn into that is still to be shown.
+ * frame until the display has caught up (graphic_hw_gl_taken), so a guest with
+ * two buffers never draws into one that is still to be copied.
  */
 static struct {
     QemuThread thread;
@@ -156,6 +156,7 @@ static struct {
     uint64_t given, taken, copied;  /* frames of the guest, by number */
     uint64_t sent, shown;       /* frames on their way to the glass */
     int64_t sent_ms;
+    bool failed;                /* the last copy did, and is made again */
     int period_ms;              /* of the display's refresh */
     int most_on_the_way;
     unsigned layout, laid_out;  /* the layer fits when they are equal */
@@ -165,7 +166,7 @@ static struct {
     MTLSize layout_size;
     MTLPixelFormat layout_format;
     QemuConsole *con;
-    int64_t given_ms;
+    int64_t held_ms;            /* when a flush was first held, or 0 */
 } presenter;
 #endif
 
@@ -173,6 +174,8 @@ static void cocoa_gl_switch(DisplayChangeListener *dcl,
                             DisplaySurface *new_surface);
 
 static void cocoa_gl_render(void);
+
+static void cocoa_gl_scanout_disable(DisplayChangeListener *dcl);
 
 static bool cocoa_gl_is_compatible_dcl(DisplayGLCtx *dgc,
                                        DisplayChangeListener *dcl);
@@ -431,7 +434,14 @@ static bool presenter_show(void)
 
     [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
         WITH_QEMU_LOCK_GUARD(&presenter.lock) {
-            presenter.copied = MAX(presenter.copied, frame);
+            if (done.status != MTLCommandBufferStatusError) {
+                presenter.copied = MAX(presenter.copied, frame);
+            } else if (presenter.taken == frame) {
+                /* No newer frame will cover for this one: take it again. */
+                presenter.taken--;
+                presenter.failed = true;
+                qemu_cond_signal(&presenter.wake);
+            }
         }
         qemu_bh_schedule(presenter.taken_bh);
     }];
@@ -458,6 +468,12 @@ static void *presenter_run(void *opaque)
         if (presenter.given == presenter.taken || !presenter.texture ||
             presenter.laid_out != presenter.layout) {
             qemu_cond_wait(&presenter.wake, &presenter.lock);
+            continue;
+        }
+        if (presenter.failed) {
+            presenter.failed = false;
+            qemu_cond_timedwait(&presenter.wake, &presenter.lock,
+                                presenter.period_ms);
             continue;
         }
         if (presenter.sent - presenter.shown >= presenter.most_on_the_way) {
@@ -495,11 +511,30 @@ static bool presenter_ahead(void)
     return presenter.given - presenter.copied > 1;
 }
 
-/* I/O thread, under the BQL */
+/* Under the BQL: true if the device should hold the flush of the last frame. */
+static bool presenter_hold(void)
+{
+    if (!presenter.active || !presenter_ahead()) {
+        return false;
+    }
+    if (!presenter.held_ms) {
+        presenter.held_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    }
+    return true;
+}
+
+/* Under the BQL */
+static void presenter_answer(void)
+{
+    presenter.held_ms = 0;
+    graphic_hw_gl_taken(presenter.con);
+}
+
+/* Under the BQL */
 static void presenter_taken(void *opaque)
 {
     if (presenter.con && !presenter_ahead()) {
-        graphic_hw_gl_taken(presenter.con);
+        presenter_answer();
     }
 }
 
@@ -507,19 +542,21 @@ static void presenter_taken(void *opaque)
 static void presenter_give(QemuConsole *con)
 {
     presenter.con = con;
-    presenter.given_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
     WITH_QEMU_LOCK_GUARD(&presenter.lock) {
         presenter.given++;
         qemu_cond_signal(&presenter.wake);
     }
 }
 
-/* I/O thread, under the BQL: a covered window must not stop the guest. */
+/*
+ * I/O thread, under the BQL: a covered window must not stop the guest.  Frames
+ * given since the flush was held do not extend its wait.
+ */
 static void presenter_check_overdue(void)
 {
-    if (presenter.con &&
-        qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - presenter.given_ms > 100) {
-        graphic_hw_gl_taken(presenter.con);
+    if (presenter.held_ms &&
+        qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - presenter.held_ms > 100) {
+        presenter_answer();
     }
 }
 
@@ -557,7 +594,7 @@ static void presenter_scanout(id<MTLTexture> texture, MTLOrigin origin,
     });
 }
 
-/* I/O thread, under the BQL */
+/* Under the BQL */
 static void presenter_disable(void)
 {
     if (!presenter.active) {
@@ -724,6 +761,15 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     }
 
     unregister_displaychangelistener(&dcl);
+#ifdef CONFIG_OPENGL
+    if (display_opengl) {
+        /*
+         * The next console may have no scanout to replace this one, and the
+         * guest of this one may wait for a frame that is not shown any more.
+         */
+        cocoa_gl_scanout_disable(&dcl);
+    }
+#endif
     qkbd_state_switch_console(kbd, con);
     dcl.con = con;
     register_displaychangelistener(&dcl);
@@ -2752,7 +2798,7 @@ static void cocoa_gl_scanout_flush(DisplayChangeListener *dcl,
 #ifdef USE_METAL
 static bool cocoa_gl_update_pending(DisplayChangeListener *dcl)
 {
-    return presenter.active && presenter_ahead();
+    return presenter_hold();
 }
 #endif
 

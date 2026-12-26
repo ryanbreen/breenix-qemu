@@ -288,7 +288,7 @@ typedef struct DisplayChangeListenerOps {
     /*
      * optional: true if the guest should wait for the display before it draws
      * more, after the last dpy_gl_update.  A display that ever returns true
-     * must call graphic_hw_gl_taken() once it has copied what it was given.
+     * must call graphic_hw_gl_taken() once the guest may go on.
      */
     bool (*dpy_gl_update_pending)(DisplayChangeListener *dcl);
 

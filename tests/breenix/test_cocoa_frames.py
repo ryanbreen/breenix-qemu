@@ -126,25 +126,31 @@ class Guest:
             assert time.monotonic() < deadline, f'{len(self.waiting)} commands never answered'
 
 
-def observe(binary, seconds=3):
-    with tempfile.TemporaryDirectory(prefix='cocoa-frames-', dir='/tmp') as tmp:
-        library = Path(tmp) / 'driver.dylib'
+class Machine:
+    """A QEMU with the driver, whose guest has two buffers to show."""
+
+    def __init__(self, binary):
+        self.directory = tempfile.TemporaryDirectory(prefix='cocoa-frames-', dir='/tmp')
+        self.path = Path(self.directory.name)
+        library = self.path / 'driver.dylib'
         subprocess.run(['/usr/bin/clang', '-Wall', '-Werror', '-Wno-deprecated-declarations', '-dynamiclib',
-                        '-framework', 'Cocoa', '-framework', 'QuartzCore',
+                        '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore',
                         str(HERE / 'cocoa_frames_driver.m'), '-o', str(library)], check=True)
-        kernel = Path(tmp) / 'idle.bin'
+        kernel = self.path / 'idle.bin'
         kernel.write_bytes(bytes.fromhex('7f2003d5ffffff17'))  # wfi; b .-4
-        log = open(Path(tmp) / 'log', 'w+')
-        env = dict(os.environ, DYLD_INSERT_LIBRARIES=str(library), ANGLE_DEFAULT_PLATFORM='metal')
-        qemu = subprocess.Popen(
+        self.log = open(self.path / 'log', 'w+')
+        env = dict(os.environ, DYLD_INSERT_LIBRARIES=str(library), ANGLE_DEFAULT_PLATFORM='metal',
+                   COCOA_FRAMES_DIR=str(self.path))
+        self.qemu = subprocess.Popen(
             [binary, '-accel', 'hvf', '-M', 'virt,gic-version=3', '-cpu', 'host', '-m', '128', '-net', 'none',
-             '-kernel', str(kernel), '-display', 'cocoa,gl=es', '-serial', 'none', '-monitor', 'none',
+             '-kernel', str(kernel), '-display', 'cocoa,gl=es', '-serial', 'vc', '-monitor', 'none',
              '-global', 'virtio-mmio.force-legacy=false', '-device', 'virtio-gpu-gl-device',
-             '-qtest', f'unix:{tmp}/qtest,server=on,wait=off', '-qtest-log', '/dev/null'], env=env, stderr=log, stdout=log)
+             '-qtest', f'unix:{self.path}/qtest,server=on,wait=off', '-qtest-log', '/dev/null'],
+            env=env, stderr=self.log, stdout=self.log)
         try:
-            guest = Guest(f'{tmp}/qtest')
+            self.guest = guest = Guest(f'{self.path}/qtest')
             width, height = 1280, 800
-            rectangle = struct.pack('<IIII', 0, 0, width, height)
+            self.rectangle = struct.pack('<IIII', 0, 0, width, height)
             guest.send(CTX_CREATE, struct.pack('<II64s', 4, 0, b'test'), 1)
             for resource in (1, 2):
                 guest.send(CREATE_3D, struct.pack('<12I', resource, TEXTURE_2D, BGRX8888,
@@ -152,32 +158,63 @@ def observe(binary, seconds=3):
                                                   width, height, 1, 1, 0, 0, 0, 0))
                 guest.send(CTX_ATTACH, struct.pack('<II', resource, 0), 1)
             guest.finish()
-            start = now()
-            frames = 0
-            while now() < start + seconds:
-                resource = 1 + frames % 2
-                due = now() + 0.01
-                guest.send(SET_SCANOUT, rectangle + struct.pack('<II', 0, resource), 1)
-                fence = guest.send(FLUSH, rectangle + struct.pack('<II', resource, 0), 1, fenced=True)
-                last = now()
-                while fence not in guest.reap():
-                    assert now() < last + 5, 'a flush was never answered'
-                frames += 1
-                time.sleep(max(0, due - now()))
-            guest.finish()
-            time.sleep(1)
-        finally:
-            qemu.terminate()
-            qemu.wait(20)
-        log.seek(0)
-        lines = [line.split() for line in log]
-        text = ' '.join(' '.join(line) for line in lines if line and line[0] not in ('answer', 'drawable'))
-        waits = [(line[1], float(line[2]), float(line[3])) for line in lines
-                 if line and line[0] == 'drawable' and float(line[2]) >= start]
-        answers = [float(line[2]) - float(line[1]) for line in lines
-                   if line and line[0] == 'answer' and start <= float(line[1]) <= last]
-        return {'frames': frames, 'shown': sum(end <= last for _, _, end in waits), 'last': last,
-                'waits': waits, 'answers': sorted(answers), 'text': text}
+        except BaseException:
+            self.qemu.terminate()
+            print(self.log.name, (self.path / 'log').read_text()[-2000:])
+            raise
+
+    def scan_out(self, resource):
+        self.guest.send(SET_SCANOUT, self.rectangle + struct.pack('<II', 0, resource), 1)
+
+    def flush(self, resource, fenced=True):
+        return self.guest.send(FLUSH, self.rectangle + struct.pack('<II', resource, 0), 1, fenced=fenced)
+
+    def lines(self):
+        """What the driver and QEMU have written, by word."""
+        return [line.split() for line in (self.path / 'log').read_text().splitlines()]
+
+    def drawables(self):
+        """When each drawable was asked for."""
+        return [float(line[2]) for line in self.lines() if line and line[0] == 'drawable']
+
+    def stop(self):
+        self.qemu.terminate()
+        self.qemu.wait(20)
+        lines = self.lines()
+        self.guest.stream.close()
+        self.guest.socket.close()
+        self.log.close()
+        self.directory.cleanup()
+        return lines
+
+
+def observe(binary, seconds=3):
+    machine = Machine(binary)
+    guest = machine.guest
+    try:
+        start = now()
+        frames = 0
+        while now() < start + seconds:
+            resource = 1 + frames % 2
+            due = now() + 0.01
+            machine.scan_out(resource)
+            fence = machine.flush(resource)
+            last = now()
+            while fence not in guest.reap():
+                assert now() < last + 5, 'a flush was never answered'
+            frames += 1
+            time.sleep(max(0, due - now()))
+        guest.finish()
+        time.sleep(1)
+    finally:
+        lines = machine.stop()
+    text = ' '.join(' '.join(line) for line in lines if line and line[0] not in ('answer', 'drawable', 'copy'))
+    waits = [(line[1], float(line[2]), float(line[3])) for line in lines
+             if line and line[0] == 'drawable' and float(line[2]) >= start]
+    answers = [float(line[2]) - float(line[1]) for line in lines
+               if line and line[0] == 'answer' and start <= float(line[1]) <= last]
+    return {'frames': frames, 'shown': sum(end <= last for _, _, end in waits), 'last': last,
+            'waits': waits, 'answers': sorted(answers), 'text': text}
 
 
 @unittest.skipUnless(BINARY, 'QEMU_GL_BINARY names no built QEMU')
@@ -197,6 +234,57 @@ class Frames(unittest.TestCase):
 
     def test_the_last_frame_is_shown(self):
         self.assertGreater(self.seen['waits'][-1][2], self.seen['last'])
+
+
+@unittest.skipUnless(BINARY, 'QEMU_GL_BINARY names no built QEMU')
+class Faults(unittest.TestCase):
+    def setUp(self):
+        self.machine = Machine(BINARY)
+        self.addCleanup(self.machine.stop)
+        self.machine.scan_out(1)
+        self.machine.flush(1)
+        self.machine.guest.finish()
+        time.sleep(0.5)
+
+    def hold(self):
+        """A flush that waits for a display with nothing to give."""
+        (self.machine.path / 'dark').touch()
+        self.machine.flush(1)
+        self.machine.guest.finish()
+        fence = self.machine.flush(1)
+        self.assertNotIn(fence, self.machine.guest.reap())
+        return fence
+
+    def test_later_frames_do_not_extend_the_wait_of_a_flush(self):
+        fence, start = self.hold(), now()
+        while fence not in self.machine.guest.reap():
+            self.assertLess(now(), start + 1, 'the flush was not answered')
+            self.machine.flush(1, fenced=False)
+            time.sleep(0.01)
+
+    def test_another_console_answers_the_flush_and_the_frame_comes_back(self):
+        fence, start = self.hold(), now()
+        (self.machine.path / 'console').write_text('1')
+        while fence not in self.machine.guest.reap():
+            self.assertLess(now(), start + 1, 'the flush was not answered')
+        time.sleep(0.2)
+        (self.machine.path / 'dark').unlink()
+        back = now()
+        (self.machine.path / 'console').write_text('0')
+        time.sleep(0.5)
+        self.assertGreater(max(self.machine.drawables()), back)
+
+    def test_a_copy_that_failed_is_made_again(self):
+        (self.machine.path / 'fail').touch()
+        self.machine.flush(1)
+        time.sleep(0.5)
+        (self.machine.path / 'fail').unlink()
+        time.sleep(0.5)
+        copies = [line[1] for line in self.machine.lines() if line and line[0] == 'copy']
+        first = copies.index('failed')
+        self.assertGreater(copies.count('failed'), 1)
+        self.assertEqual(copies[first:].count('good'), 1, copies)
+        self.assertEqual(copies[-1], 'good')
 
 
 if __name__ == '__main__':
