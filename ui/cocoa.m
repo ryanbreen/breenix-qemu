@@ -101,6 +101,13 @@ static bool allow_events;
 
 static NSInteger cbchangecount = -1;
 static QemuClipboardInfo *cbinfo;
+/*
+ * A program that copies clears the pasteboard, which counts as the change, and
+ * writes its text some milliseconds later, which does not.  So a change without
+ * a text is looked at again, at this many refreshes.
+ */
+#define CLIPBOARD_LOOKS 40
+static int cblooks;
 
 #ifdef CONFIG_OPENGL
 
@@ -2415,6 +2422,7 @@ static void cocoa_clipboard_update_info(QemuClipboardInfo *info)
         qemu_clipboard_info_unref(cbinfo);
         cbinfo = qemu_clipboard_info_ref(info);
         cbchangecount = [pasteboard changeCount];
+        cblooks = 0;
         qemu_clipboard_request(info, QEMU_CLIPBOARD_TYPE_TEXT);
     } else if (info->types[QEMU_CLIPBOARD_TYPE_TEXT].data &&
                cbchangecount == [pasteboard changeCount]) {
@@ -2538,15 +2546,22 @@ static void cocoa_refresh(DisplayChangeListener *dcl)
     COCOA_DEBUG("qemu_cocoa: cocoa_refresh\n");
     graphic_hw_update(dcl->con);
 
-    NSInteger changecount = [[NSPasteboard generalPasteboard] changeCount];
-    if (cbchangecount != changecount) {
+    NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+    NSInteger changecount = [pasteboard changeCount];
+    bool changed = cbchangecount != changecount;
+    if (changed) {
         cbchangecount = changecount;
-        qemu_clipboard_info_unref(cbinfo);
-        cbinfo = qemu_clipboard_info_new(&cbpeer, QEMU_CLIPBOARD_SELECTION_CLIPBOARD);
-        if ([[NSPasteboard generalPasteboard] availableTypeFromArray:@[NSPasteboardTypeString]]) {
-            cbinfo->types[QEMU_CLIPBOARD_TYPE_TEXT].available = true;
+        cblooks = CLIPBOARD_LOOKS;
+    }
+    if (cblooks > 0) {
+        bool text = [pasteboard availableTypeFromArray:@[NSPasteboardTypeString]];
+        cblooks = text ? 0 : cblooks - 1;
+        if (changed || text) {
+            qemu_clipboard_info_unref(cbinfo);
+            cbinfo = qemu_clipboard_info_new(&cbpeer, QEMU_CLIPBOARD_SELECTION_CLIPBOARD);
+            cbinfo->types[QEMU_CLIPBOARD_TYPE_TEXT].available = text;
+            qemu_clipboard_update(cbinfo);
         }
-        qemu_clipboard_update(cbinfo);
     }
 
     [pool release];
