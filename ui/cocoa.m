@@ -87,8 +87,6 @@ typedef struct {
     int height;
 } QEMUScreen;
 
-@class QemuCocoaPasteboardTypeOwner;
-
 static DisplayChangeListener dcl;
 static DisplaySurface *surface;
 static QKbdState *kbd;
@@ -103,8 +101,6 @@ static bool allow_events;
 
 static NSInteger cbchangecount = -1;
 static QemuClipboardInfo *cbinfo;
-static QemuEvent cbevent;
-static QemuCocoaPasteboardTypeOwner *cbowner;
 
 #ifdef CONFIG_OPENGL
 
@@ -1565,7 +1561,7 @@ static bool is_full_screen_shortcut(NSEvent *event)
     COCOA_DEBUG("QemuCocoaView: grabMouse\n");
 
     if (qemu_name)
-        [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)", qemu_name]];
+        [[self window] setTitle:[NSString stringWithFormat:@"%s - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)", qemu_name]];
     else
         [[self window] setTitle:@"QEMU - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)"];
     [self hideCursor];
@@ -1578,7 +1574,7 @@ static bool is_full_screen_shortcut(NSEvent *event)
     COCOA_DEBUG("QemuCocoaView: ungrabMouse\n");
 
     if (qemu_name)
-        [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s", qemu_name]];
+        [[self window] setTitle:[NSString stringWithUTF8String:qemu_name]];
     else
         [[self window] setTitle:@"QEMU"];
     [self unhideCursor];
@@ -1772,7 +1768,7 @@ static bool is_full_screen_shortcut(NSEvent *event)
         }
         [window setAcceptsMouseMovedEvents:YES];
         [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
-        [window setTitle:qemu_name ? [NSString stringWithFormat:@"QEMU %s", qemu_name] : @"QEMU"];
+        [window setTitle:qemu_name ? [NSString stringWithUTF8String:qemu_name] : @"QEMU"];
         [window setContentView:cocoaView];
         [window makeKeyAndOrderFront:self];
         [window center];
@@ -1798,8 +1794,6 @@ static bool is_full_screen_shortcut(NSEvent *event)
     COCOA_DEBUG("QemuCocoaAppController: dealloc\n");
 
     [cocoaView release];
-    [cbowner release];
-    cbowner = nil;
 
     [super dealloc];
 }
@@ -2392,43 +2386,6 @@ static Notifier mouse_mode_change_notifier = {
     .notify = cocoa_mouse_mode_change_notify
 };
 
-@interface QemuCocoaPasteboardTypeOwner : NSObject<NSPasteboardTypeOwner>
-@end
-
-@implementation QemuCocoaPasteboardTypeOwner
-
-- (void)pasteboard:(NSPasteboard *)sender provideDataForType:(NSPasteboardType)type
-{
-    if (type != NSPasteboardTypeString) {
-        return;
-    }
-
-    with_bql(^{
-        QemuClipboardInfo *info = qemu_clipboard_info_ref(cbinfo);
-        qemu_event_reset(&cbevent);
-        qemu_clipboard_request(info, QEMU_CLIPBOARD_TYPE_TEXT);
-
-        while (info == cbinfo &&
-               info->types[QEMU_CLIPBOARD_TYPE_TEXT].available &&
-               info->types[QEMU_CLIPBOARD_TYPE_TEXT].data == NULL) {
-            bql_unlock();
-            qemu_event_wait(&cbevent);
-            bql_lock();
-        }
-
-        if (info == cbinfo) {
-            NSData *data = [[NSData alloc] initWithBytes:info->types[QEMU_CLIPBOARD_TYPE_TEXT].data
-                                           length:info->types[QEMU_CLIPBOARD_TYPE_TEXT].size];
-            [sender setData:data forType:NSPasteboardTypeString];
-            [data release];
-        }
-
-        qemu_clipboard_info_unref(info);
-    });
-}
-
-@end
-
 static void cocoa_clipboard_notify(Notifier *notifier, void *data);
 static void cocoa_clipboard_request(QemuClipboardInfo *info,
                                     QemuClipboardType type);
@@ -2439,21 +2396,36 @@ static QemuClipboardPeer cbpeer = {
     .request = cocoa_clipboard_request
 };
 
+/*
+ * What the guest copies goes to the pasteboard at once.  It then outlives the
+ * guest, and no program of the Mac waits for the guest to paste it.
+ */
 static void cocoa_clipboard_update_info(QemuClipboardInfo *info)
 {
+    NSAutoreleasePool *pool;
+    NSPasteboard *pasteboard;
+
     if (info->owner == &cbpeer || info->selection != QEMU_CLIPBOARD_SELECTION_CLIPBOARD) {
         return;
     }
 
+    pool = [[NSAutoreleasePool alloc] init];
+    pasteboard = [NSPasteboard generalPasteboard];
     if (info != cbinfo) {
-        NSAutoreleasePool * pool = [[NSAutoreleasePool alloc] init];
         qemu_clipboard_info_unref(cbinfo);
         cbinfo = qemu_clipboard_info_ref(info);
-        cbchangecount = [[NSPasteboard generalPasteboard] declareTypes:@[NSPasteboardTypeString] owner:cbowner];
-        [pool release];
+        cbchangecount = [pasteboard changeCount];
+        qemu_clipboard_request(info, QEMU_CLIPBOARD_TYPE_TEXT);
+    } else if (info->types[QEMU_CLIPBOARD_TYPE_TEXT].data &&
+               cbchangecount == [pasteboard changeCount]) {
+        /* A copy on the Mac in the meantime is newer, and stays. */
+        NSData *data = [NSData dataWithBytes:info->types[QEMU_CLIPBOARD_TYPE_TEXT].data
+                                      length:info->types[QEMU_CLIPBOARD_TYPE_TEXT].size];
+        [pasteboard clearContents];
+        [pasteboard setData:data forType:NSPasteboardTypeString];
+        cbchangecount = [pasteboard changeCount];
     }
-
-    qemu_event_set(&cbevent);
+    [pool release];
 }
 
 static void cocoa_clipboard_notify(Notifier *notifier, void *data)
@@ -2470,25 +2442,53 @@ static void cocoa_clipboard_notify(Notifier *notifier, void *data)
     }
 }
 
+typedef struct CocoaClipboardAnswer {
+    QemuClipboardInfo *info;
+    NSData *text;
+} CocoaClipboardAnswer;
+
+static void cocoa_clipboard_answer(void *opaque)
+{
+    CocoaClipboardAnswer *answer = opaque;
+    QemuClipboardInfo *info = answer->info;
+
+    if (info == qemu_clipboard_info(QEMU_CLIPBOARD_SELECTION_CLIPBOARD)) {
+        qemu_clipboard_set_data(&cbpeer, info, QEMU_CLIPBOARD_TYPE_TEXT,
+                                [answer->text length], [answer->text bytes], true);
+        if (!info->types[QEMU_CLIPBOARD_TYPE_TEXT].data) {
+            /* Whoever asked has an empty answer.  The next one asks again. */
+            info->types[QEMU_CLIPBOARD_TYPE_TEXT].available = true;
+            info->types[QEMU_CLIPBOARD_TYPE_TEXT].requested = false;
+        }
+    }
+    qemu_clipboard_info_unref(info);
+    [answer->text release];
+    g_free(answer);
+}
+
+/*
+ * Reading the pasteboard can take long: the program that copied may have to
+ * make the text first, and macOS may ask the user.  Another thread reads it,
+ * so that the guest goes on.
+ */
 static void cocoa_clipboard_request(QemuClipboardInfo *info,
                                     QemuClipboardType type)
 {
-    NSAutoreleasePool *pool;
-    NSData *text;
+    CocoaClipboardAnswer *answer;
 
-    switch (type) {
-    case QEMU_CLIPBOARD_TYPE_TEXT:
-        pool = [[NSAutoreleasePool alloc] init];
-        text = [[NSPasteboard generalPasteboard] dataForType:NSPasteboardTypeString];
-        if (text) {
-            qemu_clipboard_set_data(&cbpeer, info, type,
-                                    [text length], [text bytes], true);
-        }
-        [pool release];
-        break;
-    default:
-        break;
+    if (type != QEMU_CLIPBOARD_TYPE_TEXT) {
+        return;
     }
+    answer = g_new0(CocoaClipboardAnswer, 1);
+    answer->info = qemu_clipboard_info_ref(info);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        answer->text = [[[NSPasteboard generalPasteboard]
+                         dataForType:NSPasteboardTypeString] retain];
+        [pool release];
+        aio_bh_schedule_oneshot(qemu_get_aio_context(),
+                                cocoa_clipboard_answer, answer);
+    });
 }
 
 static int cocoa_main(void)
@@ -2538,15 +2538,15 @@ static void cocoa_refresh(DisplayChangeListener *dcl)
     COCOA_DEBUG("qemu_cocoa: cocoa_refresh\n");
     graphic_hw_update(dcl->con);
 
-    if (cbchangecount != [[NSPasteboard generalPasteboard] changeCount]) {
+    NSInteger changecount = [[NSPasteboard generalPasteboard] changeCount];
+    if (cbchangecount != changecount) {
+        cbchangecount = changecount;
         qemu_clipboard_info_unref(cbinfo);
         cbinfo = qemu_clipboard_info_new(&cbpeer, QEMU_CLIPBOARD_SELECTION_CLIPBOARD);
         if ([[NSPasteboard generalPasteboard] availableTypeFromArray:@[NSPasteboardTypeString]]) {
             cbinfo->types[QEMU_CLIPBOARD_TYPE_TEXT].available = true;
         }
         qemu_clipboard_update(cbinfo);
-        cbchangecount = [[NSPasteboard generalPasteboard] changeCount];
-        qemu_event_set(&cbevent);
     }
 
     [pool release];
@@ -2970,8 +2970,6 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
     [cocoaView notifyMouseModeChange];
     [cocoaView updateUIInfo];
 
-    qemu_event_init(&cbevent, false);
-    cbowner = [[QemuCocoaPasteboardTypeOwner alloc] init];
     qemu_clipboard_peer_register(&cbpeer);
 
     [pool release];

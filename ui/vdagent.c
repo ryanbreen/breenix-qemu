@@ -25,7 +25,9 @@
       CONFIG_SPICE_PROTOCOL_MINOR == (minor) &&           \
       CONFIG_SPICE_PROTOCOL_MICRO >= (micro)))
 
-#define VDAGENT_BUFFER_LIMIT (1 * MiB)
+/* The longest text that goes to the guest, and room for its chunk headers. */
+#define VDAGENT_CLIPBOARD_LIMIT (16 * MiB)
+#define VDAGENT_BUFFER_LIMIT (VDAGENT_CLIPBOARD_LIMIT + 1 * MiB)
 #define VDAGENT_MOUSE_DEFAULT true
 #define VDAGENT_CLIPBOARD_DEFAULT false
 
@@ -48,6 +50,7 @@ struct VDAgentChardev {
     uint8_t *xbuf;
     uint32_t xoff, xsize;
     Buffer outbuf;
+    size_t outpos; /* what of outbuf the guest has */
 
     /* mouse */
     DeviceState mouse_dev;
@@ -140,18 +143,21 @@ static const char *type_name[] = {
 
 static void vdagent_send_buf(VDAgentChardev *vd)
 {
-    uint32_t len;
+    size_t len;
 
-    while (!buffer_empty(&vd->outbuf)) {
+    while (vd->outpos < vd->outbuf.offset) {
         len = qemu_chr_be_can_write(CHARDEV(vd));
         if (len == 0) {
-            return;
+            break;
         }
-        if (len > vd->outbuf.offset) {
-            len = vd->outbuf.offset;
-        }
-        qemu_chr_be_write(CHARDEV(vd), vd->outbuf.buffer, len);
-        buffer_advance(&vd->outbuf, len);
+        len = MIN(len, vd->outbuf.offset - vd->outpos);
+        qemu_chr_be_write(CHARDEV(vd), vd->outbuf.buffer + vd->outpos, len);
+        vd->outpos += len;
+    }
+    /* Moving the rest up at each write would copy a long text many times. */
+    if (vd->outpos > vd->outbuf.offset / 2) {
+        buffer_advance(&vd->outbuf, vd->outpos);
+        vd->outpos = 0;
     }
 }
 
@@ -166,7 +172,7 @@ static void vdagent_send_msg(VDAgentChardev *vd, VDAgentMessage *msg)
 
     msg->protocol = VD_AGENT_PROTOCOL;
 
-    if (vd->outbuf.offset + msgsize > VDAGENT_BUFFER_LIMIT) {
+    if (vd->outbuf.offset - vd->outpos + msgsize > VDAGENT_BUFFER_LIMIT) {
         error_report("buffer full, dropping message");
         return;
     }
@@ -396,9 +402,11 @@ static void vdagent_send_clipboard_data(VDAgentChardev *vd,
                                         QemuClipboardInfo *info,
                                         QemuClipboardType type)
 {
+    /* The guest gets an answer in any case, and an empty one for too much. */
+    size_t size = info->types[type].size <= VDAGENT_CLIPBOARD_LIMIT ?
+        info->types[type].size : 0;
     g_autofree VDAgentMessage *msg = g_malloc0(sizeof(VDAgentMessage) +
-                                               sizeof(uint32_t) * 2 +
-                                               info->types[type].size);
+                                               sizeof(uint32_t) * 2 + size);
 
     uint8_t *s = msg->data;
     uint32_t *data = (uint32_t *)msg->data;
@@ -415,8 +423,10 @@ static void vdagent_send_clipboard_data(VDAgentChardev *vd,
     data++;
     msg->size += sizeof(uint32_t);
 
-    memcpy(data, info->types[type].data, info->types[type].size);
-    msg->size += info->types[type].size;
+    if (size) {
+        memcpy(data, info->types[type].data, size);
+    }
+    msg->size += size;
 
     msg->type = VD_AGENT_CLIPBOARD;
     vdagent_send_msg(vd, msg);
@@ -697,6 +707,7 @@ static void vdagent_chr_open(Chardev *chr,
 static void vdagent_chr_recv_caps(VDAgentChardev *vd, VDAgentMessage *msg)
 {
     VDAgentAnnounceCapabilities *caps = (void *)msg->data;
+    QemuClipboardInfo *info;
     int i;
 
     if (msg->size < (sizeof(VDAgentAnnounceCapabilities) +
@@ -727,6 +738,12 @@ static void vdagent_chr_recv_caps(VDAgentChardev *vd, VDAgentMessage *msg)
         vd->cbpeer.notifier.notify = vdagent_clipboard_notify;
         vd->cbpeer.request = vdagent_clipboard_request;
         qemu_clipboard_peer_register(&vd->cbpeer);
+
+        /* What was copied before the guest came counts too. */
+        info = qemu_clipboard_info(QEMU_CLIPBOARD_SELECTION_CLIPBOARD);
+        if (info && info->owner) {
+            vdagent_send_clipboard_grab(vd, info);
+        }
     }
 }
 
@@ -860,6 +877,7 @@ static void vdagent_disconnect(VDAgentChardev *vd)
     trace_vdagent_disconnect();
 
     buffer_reset(&vd->outbuf);
+    vd->outpos = 0;
     vdagent_reset_bufs(vd);
     vd->caps = 0;
     if (vd->mouse_hs) {
