@@ -636,6 +636,23 @@ static void presenter_start(CAMetalLayer *layer, id<MTLCommandQueue> queue)
 }
 #endif
 
+/*
+ * macOS reads the pixels of an image when it commits what was drawn, which is
+ * after drawRect: has returned and has let go of the BQL.  The surface may be
+ * replaced by then.  So the image's provider holds the surface's pixels until
+ * macOS lets go of it, on whatever thread that is.  The BQL guards the count of
+ * a pixman image, and a bottom half has it without a wait for it here.
+ */
+static void surface_pixels_unref(void *opaque)
+{
+    qemu_pixman_image_unref(opaque);
+}
+
+static void surface_pixels_release(void *info, const void *data, size_t size)
+{
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), surface_pixels_unref, info);
+}
+
 static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEventRef cgEvent, void *userInfo)
 {
     QemuCocoaView *view = userInfo;
@@ -831,6 +848,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void)setCursor:(QEMUCursor *)given_cursor
 {
+    CFDataRef pixels;
     CGDataProviderRef provider;
     CGImageRef image;
 
@@ -843,12 +861,11 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
     cursor_ref(cursor);
 
-    provider = CGDataProviderCreateWithData(
-        NULL,
-        cursor->data,
-        cursor->width * cursor->height * 4,
-        NULL
-    );
+    /* A copy, as a device writes its next cursor into the same memory. */
+    pixels = CFDataCreate(NULL, (const UInt8 *)cursor->data,
+                          cursor->width * cursor->height * 4);
+    provider = CGDataProviderCreateWithCFData(pixels);
+    CFRelease(pixels);
 
     image = CGImageCreate(
         cursor->width, //width
@@ -893,10 +910,10 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     int stride = surface_stride(surface);
 
     CGDataProviderRef dataProviderRef = CGDataProviderCreateWithData(
-        NULL,
+        pixman_image_ref(surface->image),
         surface_data(surface),
         stride * h,
-        NULL
+        surface_pixels_release
     );
     CGImageRef imageRef = CGImageCreate(
         w, //width
