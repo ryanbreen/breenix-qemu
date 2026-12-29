@@ -528,11 +528,29 @@ static int qemu_egl_init_dpy(EGLDisplay dpy, DisplayGLMode mode)
     return 0;
 }
 
+/*
+ * The display is always ANGLE's on Metal, whatever ANGLE_DEFAULT_PLATFORM says.
+ * On ANGLE's OpenGL backend, two EGL contexts that are current on two threads
+ * share one CGL context, which only one thread may use at a time.  QEMU's main
+ * loop and its VirGL renderer thread both draw, so that backend crashes inside
+ * the driver.
+ */
 int qemu_egl_init_dpy_cocoa(DisplayGLMode mode)
 {
-    EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+#if defined(EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE) && \
+    defined(EGL_METAL_DEVICE_ANGLE)
+    static const EGLint metal[] = {
+        EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE,
+        EGL_NONE,
+    };
+    EGLDisplay dpy = EGL_NO_DISPLAY;
+    EGLAttrib device = 0, metal_device = 0;
+
+    if (epoxy_has_egl_extension(NULL, "EGL_ANGLE_platform_angle_metal")) {
+        dpy = eglGetPlatformDisplayEXT(EGL_PLATFORM_ANGLE_ANGLE, NULL, metal);
+    }
     if (dpy == EGL_NO_DISPLAY) {
-        error_report("egl: eglGetDisplay failed");
+        error_report("egl: ANGLE has no Metal display");
         return -1;
     }
 
@@ -540,28 +558,20 @@ int qemu_egl_init_dpy_cocoa(DisplayGLMode mode)
         return -1;
     }
 
-#ifdef EGL_METAL_DEVICE_ANGLE
-    if (epoxy_has_egl_extension(qemu_egl_display, "EGL_EXT_device_query")) {
-        EGLDeviceEXT device;
-        void *metal_device;
-
-        if (!eglQueryDisplayAttribEXT(qemu_egl_display,
-                                      EGL_DEVICE_EXT,
-                                      (EGLAttrib *)&device)) {
-            return 0;
-        }
-
-        if (!eglQueryDeviceAttribEXT(device,
-                                     EGL_METAL_DEVICE_ANGLE,
-                                     (EGLAttrib *)&metal_device)) {
-            return 0;
-        }
-
-        qemu_egl_angle_native_device = metal_device;
+    if (!epoxy_has_egl_extension(qemu_egl_display, "EGL_EXT_device_query") ||
+        !eglQueryDisplayAttribEXT(qemu_egl_display, EGL_DEVICE_EXT, &device) ||
+        !eglQueryDeviceAttribEXT((EGLDeviceEXT)device, EGL_METAL_DEVICE_ANGLE,
+                                 &metal_device) || !metal_device) {
+        error_report("egl: ANGLE's display has no Metal device");
+        return -1;
     }
-#endif
 
+    qemu_egl_angle_native_device = (void *)metal_device;
     return 0;
+#else
+    error_report("egl: built without ANGLE's Metal backend");
+    return -1;
+#endif
 }
 
 #if defined(CONFIG_X11) || defined(CONFIG_GBM) || defined(WIN32)

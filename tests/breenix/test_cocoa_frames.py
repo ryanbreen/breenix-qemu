@@ -129,7 +129,7 @@ class Guest:
 class Machine:
     """A QEMU with the driver, whose guest has two buffers to show."""
 
-    def __init__(self, binary):
+    def __init__(self, binary, platform='metal'):
         self.directory = tempfile.TemporaryDirectory(prefix='cocoa-frames-', dir='/tmp')
         self.path = Path(self.directory.name)
         library = self.path / 'driver.dylib'
@@ -139,12 +139,16 @@ class Machine:
         kernel = self.path / 'idle.bin'
         kernel.write_bytes(bytes.fromhex('7f2003d5ffffff17'))  # wfi; b .-4
         self.log = open(self.path / 'log', 'w+')
-        env = dict(os.environ, DYLD_INSERT_LIBRARIES=str(library), ANGLE_DEFAULT_PLATFORM='metal',
-                   COCOA_FRAMES_DIR=str(self.path))
+        env = dict(os.environ, DYLD_INSERT_LIBRARIES=str(library), COCOA_FRAMES_DIR=str(self.path),
+                   BREENIX_HOST_RENDERER_JSON=str(self.path / 'renderer.json'))
+        env.pop('ANGLE_DEFAULT_PLATFORM', None)
+        if platform is not None:
+            env['ANGLE_DEFAULT_PLATFORM'] = platform
         self.qemu = subprocess.Popen(
             [binary, '-accel', 'hvf', '-M', 'virt,gic-version=3', '-cpu', 'host', '-m', '128', '-net', 'none',
              '-kernel', str(kernel), '-display', 'cocoa,gl=es', '-serial', 'vc', '-monitor', 'none',
-             '-global', 'virtio-mmio.force-legacy=false', '-device', 'virtio-gpu-gl-device',
+             '-global', 'virtio-mmio.force-legacy=false', '-device', 'virtio-gpu-gl-device,id=gpu',
+             '-qmp', f'unix:{self.path}/qmp,server=on,wait=off',
              '-qtest', f'unix:{self.path}/qtest,server=on,wait=off', '-qtest-log', '/dev/null'],
             env=env, stderr=self.log, stdout=self.log)
         try:
